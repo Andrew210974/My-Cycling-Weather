@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Cycling Hourly Weather — Open‑Meteo (Topbar Export)</title>
+  <style>
+    :root {
+      --fg:#111; --muted:#666; --bg:#fff; --card:#f7f7f7; --grid:#e2e2e2;
+      --c1:#2563eb; --c1a: rgba(37, 99, 235, .2);
+      --c2:#16a34a; --c3:#7c3aed; --c4:#0ea5e9; --c5:#f59e0b;
+    }
+    *{box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg);margin:0}
+    .topbar{
+      position:sticky; top:0; z-index:10; background:var(--bg);
+      border-bottom:1px solid var(--grid); padding:12px 16px;
+      display:grid; gap:8px;
+      grid-template-columns:1.2fr auto 120px 120px 140px 160px auto;
+      align-items:end;
+    }
+    .topbar label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}
+    input[type=text],input[type=number],select{
+      width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--grid);font-size:14px;background:#fff;color:var(--fg)
+    }
+    button{appearance:none;border:1px solid var(--grid);background:#fff;color:var(--fg);border-radius:10px;padding:10px 12px;font-size:14px;cursor:pointer;white-space:nowrap}
+    button.primary{border-color:#0a84ff;background:#0a84ff;color:#fff}
+    .export{
+      display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end
+    }
+    .export .group{display:flex;gap:10px;align-items:center}
+    .export .group label{margin:0;font-size:12px;color:var(--fg);display:flex;align-items:center;gap:6px}
+    .wrapper{padding:16px}
+    .card{background:var(--card);border-radius:16px;padding:12px 12px 8px;margin:16px 0;box-shadow:0 1px 0 rgba(0,0,0,.05), 0 4px 16px rgba(0,0,0,.05)}
+    .error{color:#b00020;font-size:13px;margin:12px 16px;white-space:pre-wrap}
+    .cands{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 16px}
+    .cand{padding:8px;border:1px solid var(--grid);border-radius:10px;background:#fff;cursor:pointer;text-align:left;color:var(--fg)}
+    .debug{font-size:12px;color:var(--muted);white-space:pre-wrap;margin:0 16px}
+    canvas{max-height:340px;background:transparent}
+    @media(max-width:1100px){ .topbar{grid-template-columns:1fr 1fr; align-items:stretch} .export{justify-content:flex-start} }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
+</head>
+<body>
+  <div class="topbar">
+    <div>
+      <label>Location (eircode / town / landmark)</label>
+      <input id="q" type="text" placeholder="H14 K120, Redhills, Cavan" value="H14 K120, Redhills, Cavan"/>
+    </div>
+    <div><button id="btnSearch">Search</button></div>
+    <div>
+      <label>Latitude</label>
+      <input id="lat" type="number" step="0.0001" value="54.0991"/>
+    </div>
+    <div>
+      <label>Longitude</label>
+      <input id="lon" type="number" step="0.0001" value="-7.3193"/>
+    </div>
+    <div>
+      <label>Timespan</label>
+      <select id="span">
+        <option value="1">1 Day</option>
+        <option value="7">7 Days</option>
+        <option value="10" selected>10 Days</option>
+      </select>
+    </div>
+    <div>
+      <label>Day (when 1 Day)</label>
+      <select id="whichday" disabled></select>
+    </div>
+    <div class="export">
+      <div class="group">
+        <label><input type="checkbox" id="inclTemp" checked/> Temperature</label>
+        <label><input type="checkbox" id="inclPre" checked/> Precipitation</label>
+        <label><input type="checkbox" id="inclWind" checked/> Wind &amp; Gusts</label>
+      </div>
+      <button id="btnUpdate" class="primary">Update</button>
+      <button id="btnPNG">📥 Download Selected (PNG)</button>
+      <button id="btnCSV">📄 Download CSV</button>
+    </div>
+  </div>
+
+  <div id="err" class="error" style="display:none"></div>
+  <div id="cands" class="cands" style="display:none"></div>
+
+  <div class="wrapper">
+    <div class="card">
+      <div>Temperature (°C) — with Feels like</div>
+      <canvas id="ct"></canvas>
+    </div>
+    <div class="card">
+      <div>Precipitation (mm per hour)</div>
+      <canvas id="cp"></canvas>
+    </div>
+    <div class="card">
+      <div>Wind & Gusts (km/h)</div>
+      <canvas id="cw"></canvas>
+    </div>
+    <pre id="dbg" class="debug"></pre>
+  </div>
+
+<script>
+const el = (id)=>document.getElementById(id);
+let ct, cp, cw;
+let currentRows = [];
+
+function setError(m){ const e=el('err'); if(m){ e.style.display='block'; e.textContent=m; } else { e.style.display='none'; e.textContent=''; } }
+function ymdLocal(d){ const y=d.getFullYear(); const m=String(d.getMonth()+1).padStart(2,'0'); const da=String(d.getDate()).padStart(2,'0'); return `${y}-${m}-${da}`; }
+function pad2(n){ return String(n).padStart(2,'0'); }
+function labelStr(ts){ const d=new Date(ts); const wk=d.toLocaleString(undefined,{weekday:'short'}); const hh=pad2(d.getHours()); return `${wk} ${hh}:00`; }
+function withinNextNDays(tsIso, days){ const t=new Date(tsIso).getTime(); const now=Date.now(); return t>=now && t<= now+days*24*3600*1000; }
+function num(v){ const n=Number(v); return Number.isFinite(n)? n : null; }
+function minMax(arr){ const vals=arr.filter(v=>v!==null && v!==undefined); if(!vals.length) return {count:0,min:null,max:null}; return {count: vals.length, min: Math.min(...vals), max: Math.max(...vals)}; }
+
+async function fetchOpenMeteo(lat, lon, forecastDays){
+  const params = new URLSearchParams({
+    latitude:String(lat), longitude:String(lon),
+    hourly:'temperature_2m,apparent_temperature,precipitation,wind_speed_10m,wind_gusts_10m,wind_direction_10m,pressure_msl,cloud_cover',
+    forecast_days:String(forecastDays), timezone:'auto', windspeed_unit:'kmh', precipitation_unit:'mm'
+  });
+  const url = `https://api.open-meteo.com/v1/ecmwf?${params.toString()}`;
+  const res = await fetch(url);
+  if(!res.ok) throw new Error('Open-Meteo HTTP '+res.status);
+  const d = await res.json();
+  const H = d.hourly||{};
+  return (H.time||[]).map((t,i)=>({
+    time:t,
+    temp: num(H.temperature_2m?.[i]),
+    feels: num(H.apparent_temperature?.[i]),
+    precip_mm: num(H.precipitation?.[i]),
+    wind_kmh: num(H.wind_speed_10m?.[i]),
+    gust_kmh: num(H.wind_gusts_10m?.[i]),
+    wind_dir: num(H.wind_direction_10m?.[i]),
+    pressure: num(H.pressure_msl?.[i]),
+    cloud: num(H.cloud_cover?.[i])
+  }));
+}
+
+function destroyCharts(){ try{ ct && ct.destroy(); }catch{} ct=null; try{ cp && cp.destroy(); }catch{} cp=null; try{ cw && cw.destroy(); }catch{} cw=null; }
+
+function renderCharts(rows){
+  destroyCharts();
+  currentRows = rows.slice();
+
+  const labels = rows.map(r=>labelStr(r.time));
+  const temps  = rows.map(r=>r.temp);
+  const feels  = rows.map(r=>r.feels);
+  const prec   = rows.map(r=>r.precip_mm);
+  const wind   = rows.map(r=>r.wind_kmh);
+  const gust   = rows.map(r=>r.gust_kmh);
+
+  const xScaleOpts = { ticks: { maxRotation: 30, minRotation: 30 } };
+
+  ct = new Chart(document.getElementById('ct').getContext('2d'), {
+    type:'line',
+    data:{ labels, datasets:[
+      { label:'Temp (°C)', data:temps, fill:true, tension:0.25, borderWidth:2, pointRadius:1.5, borderColor:'#2563eb', backgroundColor:'rgba(37,99,235,.2)' },
+      { label:'Feels like (°C)', data:feels, tension:0.25, borderDash:[6,4], borderWidth:2, pointRadius:1.5, borderColor:'#16a34a' }
+    ]},
+    options:{ responsive:true, scales:{ x:xScaleOpts, y:{ beginAtZero:false } } }
+  });
+
+  const preY = { beginAtZero:true };
+  const pmax = Math.max(0, ...prec.filter(v=>v!==null));
+  if(pmax>0) preY.max = Math.ceil(pmax*1.2*10)/10;
+  cp = new Chart(document.getElementById('cp').getContext('2d'), {
+    type:'bar',
+    data:{ labels, datasets:[{ label:'Precip (mm)', data:prec, borderWidth:1.5, backgroundColor:'#7c3aed', borderColor:'#7c3aed' }] },
+    options:{ responsive:true, scales:{ x:xScaleOpts, y: preY }, plugins:{ legend:{display:false} } }
+  });
+
+  const windY = { beginAtZero:true };
+  const wmax = Math.max(0, ...[...wind, ...gust].filter(v=>v!==null));
+  if(wmax>0) windY.max = Math.max(10, Math.ceil(wmax*1.2));
+  cw = new Chart(document.getElementById('cw').getContext('2d'), {
+    type:'line',
+    data:{ labels, datasets:[
+      { label:'Wind (km/h)', data:wind, tension:0.25, borderWidth:2, pointRadius:1.5, borderColor:'#0ea5e9' },
+      { label:'Gust (km/h)', data:gust, tension:0.25, borderDash:[6,4], borderWidth:2, pointRadius:1.5, borderColor:'#f59e0b' },
+    ]},
+    options:{ responsive:true, scales:{ x:xScaleOpts, y: windY } }
+  });
+
+  // simple debug
+  const sT=minMax(temps), sF=minMax(feels), sP=minMax(prec), sW=minMax(wind), sG=minMax(gust);
+  el('dbg').textContent = `Points: ${labels.length}
+Temp  — n=${sT.count} min=${sT.min} max=${sT.max}
+Feels — n=${sF.count} min=${sF.min} max=${sF.max}
+Precip— n=${sP.count} min=${sP.min} max=${sP.max}
+Wind  — n=${sW.count} min=${sW.min} max=${sW.max}
+Gust  — n=${sG.count} min=${sG.min} max=${sG.max}`;
+}
+
+function populateDayOptions(){
+  const sel = el('whichday'); sel.innerHTML='';
+  const base = new Date();
+  for(let i=0;i<10;i++){
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate()+i, 12, 0, 0);
+    const opt = document.createElement('option');
+    const label = i===0 ? 'Today' : (i===1 ? 'Tomorrow' : d.toLocaleDateString(undefined, {weekday:'short', month:'short', day:'numeric'}));
+    opt.value = ymdLocal(d); opt.textContent = label; sel.appendChild(opt);
+  }
+  sel.selectedIndex = 0;
+}
+
+async function updateFromCoords(){
+  try{
+    setError('');
+    const spanVal = parseInt(el('span').value, 10) || 10;
+    const fetchDays = (spanVal===1) ? 10 : spanVal; // ensure future days work for 1-day view
+    const allRows = await fetchOpenMeteo(el('lat').value, el('lon').value, fetchDays);
+    let rows;
+    if(spanVal===1){
+      const ymd = el('whichday').value || ymdLocal(new Date());
+      rows = allRows.filter(r => ymdLocal(new Date(r.time)) === ymd);
+    } else {
+      rows = allRows.filter(r=>withinNextNDays(r.time, spanVal));
+    }
+    renderCharts(rows);
+  }catch(e){ setError((e && e.stack)? e.stack : String(e)); }
+}
+
+async function doSearch(){
+  const q = el('q').value.trim();
+  if(!q) return;
+  const url = `https://geocoding-api.open-meteo.com/v1/search?count=8&language=en&name=${encodeURIComponent(q)}`;
+  try{
+    const res = await fetch(url);
+    if(!res.ok) throw new Error('Geocoding HTTP '+res.status);
+    const data = await res.json();
+    const results = Array.isArray(data.results)? data.results : [];
+    const box = el('cands'); box.innerHTML='';
+    if(!results.length){ box.style.display='none'; setError('No results for "'+q+'". Try adding county/country.'); return; }
+    setError(''); box.style.display='grid';
+    results.forEach(r=>{
+      const b = document.createElement('button');
+      b.className='cand';
+      b.innerHTML = `<div><strong>${r.name}</strong> — ${r.admin1||''} ${r.country||''}</div>
+                     <div class="hint">${r.latitude.toFixed(4)}, ${r.longitude.toFixed(4)}</div>`;
+      b.onclick = async ()=>{
+        el('lat').value = r.latitude.toFixed(6);
+        el('lon').value = r.longitude.toFixed(6);
+        el('q').value = `${r.name}, ${r.admin1||''} ${r.country||''}`.trim();
+        box.style.display='none';
+        await updateFromCoords();
+      };
+      box.appendChild(b);
+    });
+  }catch(e){ setError((e && e.stack)? e.stack : String(e)); }
+}
+
+// Export Selected (PNG)
+function dlSelected(){
+  const charts = [];
+  if(el('inclTemp').checked && ct?.canvas) charts.push({title:'Temperature (°C) — with Feels like', canvas: ct.canvas});
+  if(el('inclPre').checked && cp?.canvas) charts.push({title:'Precipitation (mm per hour)', canvas: cp.canvas});
+  if(el('inclWind').checked && cw?.canvas) charts.push({title:'Wind & Gusts (km/h)', canvas: cw.canvas});
+  if(!charts.length){ alert('Please select at least one chart.'); return; }
+
+  const padding=24, headerH=40, sectionH=28, gap=12;
+  const width = Math.max(...charts.map(x=>x.canvas.width));
+  const chartsHeight = charts.reduce((sum,x)=> sum + x.canvas.height + sectionH + gap, 0);
+  const totalH = headerH + chartsHeight + padding;
+
+  const out = document.createElement('canvas');
+  out.width = width; out.height = totalH;
+  const ctx = out.getContext('2d');
+
+  const place = el('q').value || `${Number(el('lat').value).toFixed(4)}, ${Number(el('lon').value).toFixed(4)}`;
+  const spanT = (el('span').value==='1') ? ('1 Day — '+(el('whichday').value||ymdLocal(new Date()))) : (el('span').value+' Days');
+  const headerTitle = `Cycling Weather — ${place} — ${spanT} — ${ymdLocal(new Date())}`;
+
+  ctx.fillStyle = '#111';
+  ctx.font = '600 18px system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Helvetica, Arial, sans-serif';
+  ctx.textBaseline = 'top';
+  ctx.fillText(headerTitle, 12, 12);
+
+  let y = headerH;
+  ctx.font = '600 14px system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Helvetica, Arial, sans-serif';
+  charts.forEach(({title, canvas})=>{
+    ctx.fillText(title, 12, y);
+    y += sectionH;
+    ctx.drawImage(canvas, 0, y);
+    y += canvas.height + gap;
+  });
+
+  const a = document.createElement('a');
+  a.href = out.toDataURL('image/png');
+  a.download = `cycling_weather_${ymdLocal(new Date())}.png`;
+  a.click();
+}
+
+// CSV export of currentRows
+function dlCSV(){
+  if(!currentRows.length){ alert('No data to export yet.'); return; }
+  const header = ['time_iso','label','temp_c','feels_like_c','precip_mm','wind_kmh','gust_kmh','wind_dir_deg','pressure_hpa','cloud_pct'];
+  const lines = [header.join(',')];
+  currentRows.forEach(r=>{
+    const row = [
+      r.time, labelStr(r.time), (r.temp ?? ''), (r.feels ?? ''),
+      (r.precip_mm ?? ''), (r.wind_kmh ?? ''), (r.gust_kmh ?? ''),
+      (r.wind_dir ?? ''), (r.pressure ?? ''), (r.cloud ?? '')
+    ].map(v => (typeof v === 'string' && v.includes(',')) ? `"${v}"` : v);
+    lines.push(row.join(','));
+  });
+  const blob = new Blob([lines.join('\n')], {type:'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = `cycling_weather_${ymdLocal(new Date())}.csv`; a.click();
+  setTimeout(()=> URL.revokeObjectURL(url), 1000);
+}
+
+// Wire up
+el('btnSearch').addEventListener('click', doSearch);
+el('btnUpdate').addEventListener('click', updateFromCoords);
+el('btnPNG').addEventListener('click', dlSelected);
+el('btnCSV').addEventListener('click', dlCSV);
+el('span').addEventListener('change', ()=>{ const one = el('span').value==='1'; el('whichday').disabled = !one; if(one) populateDayOptions(); updateFromCoords(); });
+el('whichday').addEventListener('change', updateFromCoords);
+
+// Init
+populateDayOptions();
+el('whichday').disabled = el('span').value!=='1';
+updateFromCoords();
+</script>
+</body>
+</html>
